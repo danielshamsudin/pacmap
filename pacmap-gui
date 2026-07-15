@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""pacmap-gui: native GTK4/Wayland version of pacmap's package graph.
+Same data/dormant-detection backend as `pacmap`, rendered with GTK4
+DrawingArea + Cairo instead of HTML canvas — a real Wayland toplevel,
+not a browser tab."""
+
+import math
+import random
+import sys
+import time
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk, Gdk, GLib, Gio  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, "/usr/share/pacmap")
+import pacmap_core  # noqa: E402
+
+APP_ID = "dev.pacmap.Pacmap"
+
+COLORS_LIGHT = {
+    "surface": (0.988, 0.988, 0.984), "page": (0.976, 0.976, 0.969),
+    "text": (0.043, 0.043, 0.043), "text_secondary": (0.322, 0.318, 0.302),
+    "muted": (0.537, 0.529, 0.506), "gridline": (0.882, 0.878, 0.851),
+    "border": (0.043, 0.043, 0.043, 0.10),
+    "good": (0.047, 0.639, 0.047), "warning": (0.980, 0.698, 0.098),
+    "serious": (0.925, 0.514, 0.353), "critical": (0.816, 0.231, 0.231),
+}
+COLORS_DARK = {
+    "surface": (0.102, 0.102, 0.098), "page": (0.051, 0.051, 0.051),
+    "text": (1, 1, 1), "text_secondary": (0.765, 0.761, 0.718),
+    "muted": (0.537, 0.529, 0.506), "gridline": (0.173, 0.173, 0.165),
+    "border": (1, 1, 1, 0.10),
+    "good": (0.047, 0.639, 0.047), "warning": (0.980, 0.698, 0.098),
+    "serious": (0.925, 0.514, 0.353), "critical": (0.816, 0.231, 0.231),
+}
+LEGEND = [
+    ("good", "In use"),
+    ("warning", "Recently installed"),
+    ("serious", "Unknown usage, no deps"),
+    ("critical", "Stale, no deps (dormant)"),
+]
+
+REPULSION, SPRING, SPRING_LEN, CENTER, DAMP = 2200, 0.02, 70, 0.003, 0.85
+SETTLE_TICKS = 400
+
+
+class GraphNode:
+    def __init__(self, data):
+        self.data = data
+        self.id = data["id"]
+        self.x = random.uniform(-300, 300)
+        self.y = random.uniform(-300, 300)
+        self.vx = self.vy = 0.0
+        self.r = max(4, math.sqrt(max(data["size_bytes"], 0) / 1024**2) * 1.8)
+        self.fixed = False
+
+    def bucket(self, now):
+        if not self.data["dormant"]:
+            if (self.data["install_epoch"] and
+                    (now - self.data["install_epoch"]) < 14 * 86400 and
+                    self.data["in_degree"] == 0 and
+                    self.data["usage_status"] != "active"):
+                return "warning"
+            return "good"
+        return "serious" if self.data["usage_status"] == "unknown" else "critical"
+
+
+class PacmapWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="pacmap")
+        self.set_default_size(1280, 820)
+
+        self.nodes = {}
+        self.edges = []
+        self.hovered = None
+        self.selected = None
+        self.drag_node = None
+        self.panning = False
+        self.last_px = self.last_py = 0.0
+        self.pan_x = self.pan_y = 0.0
+        self.scale = 1.0
+        self.ticks = 0
+        self.isolated = set()
+        self.mouse_x = self.mouse_y = -1000.0
+
+        self._build_ui()
+        GLib.idle_add(self._load_data)
+
+    # ---------- UI construction ----------
+    def _build_ui(self):
+        header = Gtk.HeaderBar()
+        self.set_titlebar(header)
+
+        self.summary_label = Gtk.Label(label="Loading...")
+        self.summary_label.add_css_class("dim-label")
+        header.pack_start(self.summary_label)
+
+        self.search_entry = Gtk.SearchEntry(placeholder_text="Search packages...")
+        self.search_entry.set_size_request(220, -1)
+        self.search_entry.connect("search-changed", self._on_search)
+        header.pack_end(self.search_entry)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.set_child(root)
+
+        self.legend_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.legend_box.set_margin_top(8)
+        self.legend_box.set_margin_bottom(8)
+        self.legend_box.set_margin_start(14)
+        self.legend_box.set_margin_end(14)
+        root.append(self.legend_box)
+        self._build_legend()
+
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_vexpand(True)
+        paned.set_resize_start_child(True)
+        paned.set_shrink_start_child(False)
+        paned.set_resize_end_child(False)
+        paned.set_shrink_end_child(False)
+        paned.set_position(960)
+        root.append(paned)
+
+        self.canvas = Gtk.DrawingArea()
+        self.canvas.set_hexpand(True)
+        self.canvas.set_vexpand(True)
+        self.canvas.set_size_request(400, 300)
+        self.canvas.set_draw_func(self._on_draw, None)
+        paned.set_start_child(self.canvas)
+        self._wire_canvas_input()
+
+        sidebar = Gtk.ScrolledWindow()
+        sidebar.set_size_request(300, -1)
+        sidebar.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sidebar_box.set_margin_top(10)
+        sidebar_box.set_margin_start(12)
+        sidebar_box.set_margin_end(12)
+        title = Gtk.Label(label="Dormant candidates", xalign=0)
+        title.add_css_class("heading")
+        sidebar_box.append(title)
+        self.dormant_sub = Gtk.Label(label="", xalign=0, wrap=True)
+        self.dormant_sub.add_css_class("dim-label")
+        self.dormant_sub.set_margin_bottom(6)
+        sidebar_box.append(self.dormant_sub)
+        self.dormant_list = Gtk.ListBox()
+        self.dormant_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.dormant_list.connect("row-activated", self._on_dormant_row)
+        sidebar_box.append(self.dormant_list)
+        sidebar.set_child(sidebar_box)
+        paned.set_end_child(sidebar)
+
+    def _build_legend(self):
+        for bucket, label in LEGEND:
+            btn = Gtk.ToggleButton()
+            btn.add_css_class("flat")
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            dot = Gtk.DrawingArea(content_width=10, content_height=10)
+            dot.set_draw_func(self._draw_dot, bucket)
+            box.append(dot)
+            box.append(Gtk.Label(label=label))
+            btn.set_child(box)
+            btn.connect("toggled", self._on_legend_toggle, bucket)
+            self.legend_box.append(btn)
+
+        ring_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ring = Gtk.DrawingArea(content_width=10, content_height=10)
+        ring.set_draw_func(self._draw_ring, None)
+        ring_box.append(ring)
+        ring_box.append(Gtk.Label(label="AUR / foreign (dashed ring)"))
+        self.legend_box.append(ring_box)
+
+    def _draw_dot(self, area, cr, w, h, bucket):
+        c = self._colors()[bucket]
+        cr.set_source_rgb(*c)
+        cr.arc(w / 2, h / 2, w / 2, 0, 2 * math.pi)
+        cr.fill()
+
+    def _draw_ring(self, area, cr, w, h, _data):
+        cr.set_source_rgb(*self._colors()["muted"])
+        cr.set_dash([2, 2])
+        cr.set_line_width(1.5)
+        cr.arc(w / 2, h / 2, w / 2 - 1, 0, 2 * math.pi)
+        cr.stroke()
+
+    def _colors(self):
+        prefer_dark = Gtk.Settings.get_default().get_property("gtk-application-prefer-dark-theme")
+        return COLORS_DARK if prefer_dark else COLORS_LIGHT
+
+    # ---------- data loading ----------
+    def _load_data(self):
+        self.summary_label.set_label("Reading pacman database...")
+        nodes, edges = pacmap_core.collect_graph(stale_days=90)
+        self.nodes = {n["id"]: GraphNode(n) for n in nodes}
+        self.edges = [(s, t) for s, t in edges if s in self.nodes and t in self.nodes]
+
+        dormant = [n for n in self.nodes.values() if n.data["dormant"]]
+        dormant_bytes = sum(n.data["size_bytes"] for n in dormant)
+        self.summary_label.set_label(
+            f"{len(self.nodes)} explicit · {len(self.edges)} links · "
+            f"{len(dormant)} dormant ({dormant_bytes / 1024**2:.0f} MiB)"
+        )
+        self.dormant_sub.set_label(
+            "Explicitly installed, nothing depends on them, unused past the threshold."
+            if dormant else "Nothing looks dormant. Nice."
+        )
+        for n in sorted(dormant, key=lambda n: -n.data["size_bytes"]):
+            row = Gtk.ListBoxRow()
+            row.pacmap_id = n.id
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            box.set_margin_top(4)
+            box.set_margin_bottom(4)
+            name = Gtk.Label(label=n.id, xalign=0, hexpand=True)
+            size = Gtk.Label(label=f"{n.data['size_bytes'] / 1024**2:.1f} MiB")
+            size.add_css_class("dim-label")
+            box.append(name)
+            box.append(size)
+            row.set_child(box)
+            self.dormant_list.append(row)
+
+        GLib.timeout_add(16, self._tick)
+        return False  # one-shot idle callback
+
+    # ---------- physics ----------
+    def _tick(self):
+        if self.ticks < SETTLE_TICKS or self.drag_node is not None:
+            self._step_physics()
+            self.ticks += 1
+        self.canvas.queue_draw()
+        return True
+
+    def _step_physics(self):
+        nodes = list(self.nodes.values())
+        for a in nodes:
+            if a.fixed:
+                continue
+            fx, fy = -a.x * CENTER, -a.y * CENTER
+            for b in nodes:
+                if a is b:
+                    continue
+                dx, dy = a.x - b.x, a.y - b.y
+                d2 = dx * dx + dy * dy or 0.01
+                f = REPULSION / d2
+                d = math.sqrt(d2)
+                fx += (dx / d) * f
+                fy += (dy / d) * f
+            a.vx = (a.vx + fx) * DAMP
+            a.vy = (a.vy + fy) * DAMP
+        for s, t in self.edges:
+            a, b = self.nodes[s], self.nodes[t]
+            dx, dy = b.x - a.x, b.y - a.y
+            d = math.sqrt(dx * dx + dy * dy) or 0.01
+            f = (d - SPRING_LEN) * SPRING
+            fx, fy = (dx / d) * f, (dy / d) * f
+            if not a.fixed:
+                a.vx += fx
+                a.vy += fy
+            if not b.fixed:
+                b.vx -= fx
+                b.vy -= fy
+        for n in nodes:
+            if n.fixed:
+                continue
+            n.x += n.vx * 0.02
+            n.y += n.vy * 0.02
+
+    # ---------- rendering ----------
+    def _on_draw(self, area, cr, width, height, _data):
+        colors = self._colors()
+        cr.set_source_rgb(*colors["page"])
+        cr.paint()
+        if not self.nodes:
+            return
+
+        if self.pan_x == 0 and self.pan_y == 0 and self.ticks <= 1:
+            self.pan_x, self.pan_y = width / 2, height / 2
+
+        cr.save()
+        cr.translate(self.pan_x, self.pan_y)
+        cr.scale(self.scale, self.scale)
+
+        active_id = self.selected or self.hovered
+        neighbor_ids = set()
+        if active_id:
+            for s, t in self.edges:
+                if s == active_id or t == active_id:
+                    neighbor_ids.add(s)
+                    neighbor_ids.add(t)
+
+        cr.set_line_width(1.2 / self.scale)
+        for s, t in self.edges:
+            a, b = self.nodes[s], self.nodes[t]
+            dim = active_id and not (s in neighbor_ids and t in neighbor_ids)
+            cr.set_source_rgba(*colors["gridline"][:3], 0.15 if dim else 0.7)
+            cr.move_to(a.x, a.y)
+            cr.line_to(b.x, b.y)
+            cr.stroke()
+
+        now = time.time()
+        for n in self.nodes.values():
+            bucket = n.bucket(now)
+            dim_isolate = self.isolated and bucket not in self.isolated
+            dim_focus = active_id and n.id not in neighbor_ids and n.id != active_id
+            alpha = 0.15 if (dim_isolate or dim_focus) else 1.0
+
+            cr.set_source_rgba(*colors[bucket], alpha)
+            cr.arc(n.x, n.y, n.r, 0, 2 * math.pi)
+            cr.fill()
+
+            if n.data["foreign"]:
+                cr.set_source_rgba(*colors["muted"], alpha)
+                cr.set_dash([2 / self.scale, 2 / self.scale])
+                cr.set_line_width(2 / self.scale)
+                cr.arc(n.x, n.y, n.r, 0, 2 * math.pi)
+                cr.stroke()
+                cr.set_dash([])
+
+            if n.id == active_id:
+                cr.set_source_rgba(*colors["text"], 1.0)
+                cr.set_line_width(2 / self.scale)
+                cr.arc(n.x, n.y, n.r, 0, 2 * math.pi)
+                cr.stroke()
+
+            if n.data["dormant"] or n.id == active_id or self.scale > 1.4:
+                cr.set_source_rgba(*colors["text"], 0.25 if (dim_isolate or dim_focus) else 1.0)
+                cr.set_font_size(11 / self.scale)
+                cr.move_to(n.x + n.r + 4 / self.scale, n.y + 4 / self.scale)
+                cr.show_text(n.id)
+
+        cr.restore()
+
+        if self.hovered and self.hovered in self.nodes:
+            self._draw_tooltip(cr, colors, self.nodes[self.hovered])
+
+    def _draw_tooltip(self, cr, colors, n):
+        lines = [
+            n.id + (" (AUR)" if n.data["foreign"] else ""),
+            f"Version: {n.data['version']}",
+            f"Size: {n.data['size_bytes'] / 1024**2:.1f} MiB",
+            f"Depended on by: {n.data['in_degree']}",
+            f"Status: {'dormant candidate' if n.data['dormant'] else n.data['usage_status']}",
+        ]
+        cr.set_font_size(12)
+        widths = [cr.text_extents(l).width for l in lines]
+        box_w = max(widths) + 20
+        box_h = len(lines) * 16 + 14
+        x, y = self.mouse_x + 14, self.mouse_y + 14
+
+        cr.set_source_rgb(*colors["surface"])
+        cr.rectangle(x, y, box_w, box_h)
+        cr.fill()
+        cr.set_source_rgba(*colors["border"])
+        cr.set_line_width(1)
+        cr.rectangle(x, y, box_w, box_h)
+        cr.stroke()
+
+        for i, line in enumerate(lines):
+            cr.set_source_rgb(*(colors["text"] if i == 0 else colors["text_secondary"]))
+            cr.move_to(x + 10, y + 18 + i * 16)
+            cr.show_text(line)
+
+    # ---------- input ----------
+    def _wire_canvas_input(self):
+        click = Gtk.GestureClick.new()
+        click.set_button(1)
+        click.connect("pressed", self._on_press)
+        click.connect("released", self._on_release)
+        self.canvas.add_controller(click)
+
+        motion = Gtk.EventControllerMotion.new()
+        motion.connect("motion", self._on_motion)
+        motion.connect("leave", self._on_leave)
+        self.canvas.add_controller(motion)
+
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.connect("scroll", self._on_scroll)
+        self.canvas.add_controller(scroll)
+
+    def _to_world(self, px, py):
+        return (px - self.pan_x) / self.scale, (py - self.pan_y) / self.scale
+
+    def _node_at(self, px, py):
+        x, y = self._to_world(px, py)
+        best, best_d = None, float("inf")
+        for n in self.nodes.values():
+            d = math.hypot(n.x - x, n.y - y)
+            hit = max(n.r, 12 / self.scale)
+            if d < hit and d < best_d:
+                best, best_d = n, d
+        return best
+
+    def _on_press(self, gesture, n_press, x, y):
+        node = self._node_at(x, y)
+        if node:
+            self.drag_node = node
+            node.fixed = True
+        else:
+            self.panning = True
+            self.last_px, self.last_py = x, y
+
+    def _on_release(self, gesture, n_press, x, y):
+        was_dragging = self.drag_node is not None
+        if self.drag_node:
+            self.drag_node.fixed = False
+        if not was_dragging and not self.panning:
+            clicked = self._node_at(x, y)
+            if clicked:
+                self.selected = None if self.selected == clicked.id else clicked.id
+        self.drag_node = None
+        self.panning = False
+
+    def _on_motion(self, controller, x, y):
+        self.mouse_x, self.mouse_y = x, y
+        if self.drag_node:
+            wx, wy = self._to_world(x, y)
+            self.drag_node.x, self.drag_node.y = wx, wy
+            self.drag_node.vx = self.drag_node.vy = 0
+            self.canvas.queue_draw()
+            return
+        if self.panning:
+            self.pan_x += x - self.last_px
+            self.pan_y += y - self.last_py
+            self.last_px, self.last_py = x, y
+            self.canvas.queue_draw()
+            return
+        node = self._node_at(x, y)
+        new_hover = node.id if node else None
+        if new_hover != self.hovered:
+            self.hovered = new_hover
+            self.canvas.queue_draw()
+
+    def _on_leave(self, controller):
+        self.hovered = None
+        self.canvas.queue_draw()
+
+    def _on_scroll(self, controller, dx, dy):
+        x, y = self.mouse_x, self.mouse_y
+        before = self._to_world(x, y)
+        self.scale *= 0.9 if dy > 0 else 1.1
+        self.scale = min(max(self.scale, 0.15), 6)
+        after = self._to_world(x, y)
+        self.pan_x += (after[0] - before[0]) * self.scale
+        self.pan_y += (after[1] - before[1]) * self.scale
+        self.canvas.queue_draw()
+        return True
+
+    def _on_legend_toggle(self, btn, bucket):
+        if btn.get_active():
+            self.isolated.add(bucket)
+        else:
+            self.isolated.discard(bucket)
+        self.canvas.queue_draw()
+
+    def _on_dormant_row(self, listbox, row):
+        self._focus_node(row.pacmap_id)
+
+    def _on_search(self, entry):
+        q = entry.get_text().strip().lower()
+        if not q:
+            return
+        for n in self.nodes.values():
+            if q in n.id.lower():
+                self._focus_node(n.id)
+                break
+
+    def _focus_node(self, node_id):
+        self.selected = node_id
+        n = self.nodes.get(node_id)
+        if n:
+            w = self.canvas.get_width() or 800
+            h = self.canvas.get_height() or 600
+            self.pan_x = w / 2 - n.x * self.scale
+            self.pan_y = h / 2 - n.y * self.scale
+        self.canvas.queue_draw()
+
+
+class PacmapApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_activate(self):
+        win = self.props.active_window
+        if not win:
+            win = PacmapWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    app = PacmapApp()
+    sys.exit(app.run(sys.argv))

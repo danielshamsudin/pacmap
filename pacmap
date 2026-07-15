@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""pacmap: visualize installed pacman/AUR packages as an interactive graph of
+what depends on what, and flag explicitly-installed packages that look
+dormant (never/rarely used, sitting around eating disk space)."""
+
+import argparse
+import json
+import sys
+import time
+import webbrowser
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, "/usr/share/pacmap")
+import pacmap_core  # noqa: E402
+
+DEFAULT_OUTPUT = Path.home() / ".cache" / "pacmap" / "graph.html"
+TEMPLATE_PATH = Path(__file__).resolve().parent / "graph_template.html"
+# Installed location (see PKGBUILD/package()) falls back here if run from /usr/bin.
+FALLBACK_TEMPLATE = Path("/usr/share/pacmap/graph_template.html")
+
+
+def render_html(nodes, edges, stale_days, template_path):
+    data = {
+        "nodes": nodes,
+        "edges": [{"source": s, "target": t} for s, t in edges],
+        "stale_days": stale_days,
+        "generated_epoch": time.time(),
+    }
+    template = template_path.read_text()
+    return template.replace("__PACMAP_DATA__", json.dumps(data))
+
+
+def find_template():
+    if TEMPLATE_PATH.exists():
+        return TEMPLATE_PATH
+    if FALLBACK_TEMPLATE.exists():
+        return FALLBACK_TEMPLATE
+    sys.exit(f"Could not find graph_template.html next to this script or at {FALLBACK_TEMPLATE}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-o", "--output", type=Path, default=DEFAULT_OUTPUT,
+                         help=f"Output HTML path (default: {DEFAULT_OUTPUT})")
+    parser.add_argument("--stale-days", type=int, default=90,
+                         help="Days without use before an unlinked package is flagged dormant (default: 90)")
+    parser.add_argument("--no-open", action="store_true", help="Don't open the result in a browser")
+    args = parser.parse_args()
+
+    nodes, edges = pacmap_core.collect_graph(args.stale_days, progress=print)
+
+    dormant_count = sum(1 for n in nodes if n["dormant"])
+    dormant_bytes = sum(n["size_bytes"] for n in nodes if n["dormant"])
+    print(f"{len(nodes)} explicit packages, {len(edges)} links, "
+          f"{dormant_count} look dormant ({dormant_bytes / 1024**2:.1f} MiB).")
+
+    template_path = find_template()
+    html = render_html(nodes, edges, args.stale_days, template_path)
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(html)
+    print(f"Wrote {args.output}")
+
+    if not args.no_open:
+        webbrowser.open(f"file://{args.output.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
