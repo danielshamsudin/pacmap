@@ -1,0 +1,17 @@
+pkgbase = pacmap
+	pkgdesc = Interactive graph of your explicitly-installed pacman/AUR packages, with dormant-package detection. Includes a native GTK4/Wayland viewer.
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/danielshamsudin/pacmap
+	arch = any
+	license = MIT
+	depends = python
+	depends = pacman
+	depends = gtk4
+	depends = python-gobject
+	depends = python-cairo
+	optdepends = xdg-utils: auto-open the HTML graph in your default browser
+	source = pacmap-0.1.0.tar.gz::https://github.com/danielshamsudin/pacmap/archive/refs/tags/v0.1.0.tar.gz
+	sha256sums = 9794d116f149936683587dcce1ec83ad4602b8b38642d000d7e3d465cbd8055a
+
+pkgname = pacmap
