@@ -9,7 +9,8 @@ packages.
 
 Two frontends, one backend:
 
-- **`pacmap`** — generates a self-contained HTML file (vanilla JS, no CDN
+- **`pacmap`** — lists your top dormant packages in the terminal; with
+  `--visual` it also generates a self-contained HTML graph (vanilla JS, no CDN
   dependencies) and opens it in your default browser.
 - **`pacmap-gui`** — a native GTK4 app. On Wayland compositors (tested on
   Hyprland) it runs as a genuine Wayland client, not an XWayland window.
@@ -18,6 +19,14 @@ Both read live from `pacman`/`systemd` each time you run them — nothing is
 tracked in the background, there's no daemon.
 
 ## Install
+
+Prebuilt package (any architecture), from the latest GitHub release:
+
+```bash
+sudo pacman -U https://github.com/danielshamsudin/pacmap/releases/download/v0.2.0/pacmap-0.2.0-1-any.pkg.tar.zst
+```
+
+Or build from source:
 
 ```bash
 git clone https://github.com/danielshamsudin/pacmap.git
