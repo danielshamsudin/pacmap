@@ -1,6 +1,6 @@
 # Maintainer: Daniel Shamsudin <danielshamsudin8@gmail.com>
 pkgname=pacmap
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Interactive graph of your explicitly-installed pacman/AUR packages, with dormant-package detection. Includes a native GTK4/Wayland viewer."
 arch=('any')
@@ -9,7 +9,7 @@ license=('MIT')
 depends=('python' 'pacman' 'gtk4' 'python-gobject' 'python-cairo')
 optdepends=('xdg-utils: auto-open the HTML graph in your default browser')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/danielshamsudin/pacmap/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('9794d116f149936683587dcce1ec83ad4602b8b38642d000d7e3d465cbd8055a')
+sha256sums=('76a296a1832742c3a191a787e2158df65fa6006280a340ed47ebef408869a403')
 
 package() {
     cd "$pkgname-$pkgver"
