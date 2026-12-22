@@ -28,9 +28,11 @@ makepkg -si
 ## Usage
 
 ```bash
-pacmap                     # generate + open the HTML graph
+pacmap                     # list the top 5 dormant packages by size
+pacmap --top 10            # list the top 10 instead
 pacmap --stale-days 30     # flag anything unused in the last 30 days instead of 90
-pacmap --no-open           # just write ~/.cache/pacmap/graph.html
+pacmap --visual            # also generate + open the interactive HTML graph
+pacmap --visual --no-open  # just write ~/.cache/pacmap/graph.html
 
 pacmap-gui                 # native GTK4/Wayland window
 ```

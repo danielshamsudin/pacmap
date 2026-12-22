@@ -5,6 +5,8 @@ dormant (never/rarely used, sitting around eating disk space)."""
 
 import argparse
 import json
+import shutil
+import subprocess
 import sys
 import time
 import webbrowser
@@ -39,13 +41,59 @@ def find_template():
     sys.exit(f"Could not find graph_template.html next to this script or at {FALLBACK_TEMPLATE}")
 
 
+def open_in_browser(path):
+    """Open `path` without letting the browser write to our terminal (e.g.
+    Firefox's "Opening in existing browser session.")."""
+    url = f"file://{path.resolve()}"
+    opener = shutil.which("xdg-open")
+    if opener:
+        subprocess.Popen([opener, url], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    else:
+        webbrowser.open(url)
+
+
+def positive_int(value):
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
+
+
+def format_size(size_bytes):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size_bytes < 1024 or unit == "GiB":
+            return f"{size_bytes:.1f} {unit}" if unit != "B" else f"{size_bytes} B"
+        size_bytes /= 1024
+
+
+def print_top_dormant(nodes, top):
+    dormant = sorted((n for n in nodes if n["dormant"]), key=lambda n: n["size_bytes"], reverse=True)
+    if not dormant:
+        print("No dormant packages found.")
+        return
+    shown = dormant[:top]
+    print(f"\nTop {len(shown)} dormant package{'s' if len(shown) != 1 else ''} by size:")
+    width = max(len(n["id"]) for n in shown)
+    for i, n in enumerate(shown, 1):
+        print(f"{i:>3}. {n['id']:<{width}}  {format_size(n['size_bytes']):>10}  {n['version']}")
+    if len(dormant) > len(shown):
+        print(f"     ... and {len(dormant) - len(shown)} more (use --top N to show more)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--top", type=positive_int, default=5, metavar="N",
+                         help="Number of dormant packages to list, largest first (default: 5)")
+    parser.add_argument("--visual", action="store_true",
+                         help="Also generate the interactive HTML graph and open it in a browser")
     parser.add_argument("-o", "--output", type=Path, default=DEFAULT_OUTPUT,
-                         help=f"Output HTML path (default: {DEFAULT_OUTPUT})")
+                         help=f"Output HTML path, used with --visual (default: {DEFAULT_OUTPUT})")
     parser.add_argument("--stale-days", type=int, default=90,
                          help="Days without use before an unlinked package is flagged dormant (default: 90)")
-    parser.add_argument("--no-open", action="store_true", help="Don't open the result in a browser")
+    parser.add_argument("--no-open", action="store_true",
+                         help="With --visual: write the HTML but don't open a browser")
     args = parser.parse_args()
 
     nodes, edges = pacmap_core.collect_graph(args.stale_days, progress=print)
@@ -55,15 +103,18 @@ def main():
     print(f"{len(nodes)} explicit packages, {len(edges)} links, "
           f"{dormant_count} look dormant ({dormant_bytes / 1024**2:.1f} MiB).")
 
-    template_path = find_template()
-    html = render_html(nodes, edges, args.stale_days, template_path)
+    print_top_dormant(nodes, args.top)
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(html)
-    print(f"Wrote {args.output}")
+    if args.visual:
+        template_path = find_template()
+        html = render_html(nodes, edges, args.stale_days, template_path)
 
-    if not args.no_open:
-        webbrowser.open(f"file://{args.output.resolve()}")
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(html)
+        print(f"\nWrote {args.output}")
+
+        if not args.no_open:
+            open_in_browser(args.output)
 
 
 if __name__ == "__main__":
